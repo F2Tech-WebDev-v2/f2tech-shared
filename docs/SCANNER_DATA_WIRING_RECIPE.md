@@ -471,6 +471,90 @@ id (Vercel doesn't auto-follow manually-pinned aliases).
 See `LIVE_DATA_SCANNER_RECIPE.md` §11.7 for the vercel.json rewrites
 that route the SPA's `/api/*` to your backend.
 
+### 8.9 Collection plurality — producer may write SLUG_ORDERS not SLUG_ORDER
+
+IT-F2-490 trap: `Scanners.<slug>.DataSource.Collections` shipped as
+`['ACT_ORDER','ACT_POSITIONS','ACT_TRADES']` but the producer wrote
+to `ACT_ORDERS` (plural). SPA + backend reader looked at the wrong
+collection and got zero rows. Probe the producer db first before
+setting Collections:
+
+```bash
+# list actual collection names in the per-day db
+mongosh "<uri>/<Customer>_LIVE-$(date +%Y-%m-%d)" --eval 'db.getCollectionNames()'
+# verify __schema__ singleton is present
+db.ACT_TRADES.findOne({_id:'__schema__'})
+```
+
+If producer renames mid-ship, update `DataSource.Collections` AND any
+Stream subdoc's `Collection` field (see §8.10) AND pm2-restart
+f2-admin-service2 to invalidate the scanner cache.
+
+### 8.10 f2-api Stream subdoc wires the WebSocket route
+
+A scanner that needs live push over WebSocket adds a `Stream` sub-doc
+on `F2-ADMIN.Scanners.<slug>`. `f2-api`'s `loadStreamViewsFromScanners`
+reads every matching row at boot and registers `/ws/<WsPath>` plus
+subscribes to the Redis pub/sub `<Channel>`. Shape (customer-agnostic):
+
+```jsonc
+{
+  "_id": "<scanner-slug>",
+  // ... existing fields ...
+  "Stream": {
+    "Enabled": true,
+    "Channel":           "<customer-slug>:<scanner-slug>:signals",
+    "WsPath":            "<customer-slug>/<scanner-slug>/signals",
+    "SourceDbPattern":   "<CustomerPascal>_LIVE-{ET-date}",
+    "Collection":        "<SCANNER_ABBREV>_TRADES",
+    "KeyField":          "symbol",
+    "SchemaDoc":         "__schema__",
+    "Legacy":            false
+  }
+}
+```
+
+Reload cycle:
+
+```bash
+pm2 reload f2-api
+# boot log confirms:
+#   [stream] views wired=N rejected=0
+#   [push sub] subscribed <customer>:<scanner>:signals (total=M)
+```
+
+Verify the route is live:
+
+```bash
+curl -I http://127.0.0.1:3000/ws/<customer>/<scanner>/signals
+# 401 Unauthorized = route registered + auth-gated (GOOD)
+# 404 Not Found = route not wired (BAD — check Stream.Enabled, SchemaDoc, Legacy)
+```
+
+**Logger misnomer**: the boot log prints
+`[schema <slug>] LEGACY view (Stream.Legacy:true; raw-doc broadcast; no static-token stripping)`
+for **every** wired view, regardless of your Stream.Legacy value. The
+parenthetical is a static description template, not a dynamic flag
+read. Don't panic when Legacy:false shows up as LEGACY view in the
+log; verify behavior by hitting the route.
+
+### 8.11 Producer must publish to the Redis Channel for WS to carry data
+
+Having a registered /ws route + subscription isn't enough. The producer
+service has to **PUBLISH** to the `<customer>:<scanner>:signals` Redis
+channel on every row update. Without that, f2-api holds an open WS +
+sends nothing to connected clients. Confirm:
+
+```bash
+redis-cli psubscribe '<customer>:*'
+# publish-test:
+# redis-cli publish '<customer>:<scanner>:signals' '{"symbol":"TEST","px":1}'
+```
+
+If no frames arrive in your SPA when a known-good test publish fires,
+the gate is downstream (f2-api WS fanout). If the test publish arrives
+but production rows don't, producer isn't wired to publish.
+
 ---
 
 ## 9. Adoption checklist for a new scanner
