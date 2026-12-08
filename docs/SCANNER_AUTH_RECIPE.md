@@ -57,6 +57,30 @@ Scanner SPAs don't speak Cognito directly. They speak **sid → f2-admin-service
 
 **Credentials matter.** `fetch(REDEEM_URL, { ..., credentials: 'include' })` is non-negotiable. Without it the browser silently drops the `Set-Cookie` on the response and step 2's cookie-recovery has nothing to recover from. Same for `mint-sid-from-cookies`.
 
+### apiBase guard trap — f2tech-shared@#18e6512 and earlier pins
+
+`f2tech-shared/sid-handoff`'s `redeemSid(sid, apiBase)` at pin `#18e6512` rejects empty-string apiBase with a short-circuit:
+
+```js
+if (!apiBase || typeof apiBase !== "string") {
+  return { error: true, status: null, body: null, message: "redeemSid: missing apiBase" };
+}
+```
+
+This is subtle: the SPA renders its "Sign-in failed" splash, but **`POST /rest/auth/redeem-session` never fires** — guard returns before the fetch. HAR capture is the only way to notice (see [`SMOKE_TEST_RECIPE.md`](SMOKE_TEST_RECIPE.md) §3.2: smoke pass criterion is "redeem POST fires"; missing POST is a critical failure).
+
+**Fix for SPAs on pre-fix f2tech-shared pins** — pass `window.location.origin` instead of empty string:
+
+```ts
+const apiBase =
+  (import.meta.env.VITE_F2_API_URL as string | undefined) ||
+  window.location.origin;
+// ↑ stays same-origin AND satisfies the truthy guard. Vercel's vercel.json
+// rewrite routes /rest/auth/* through to f2-admin-service2.
+```
+
+The IT-F2-477 commit `af923a9` on branch `it-f2-477-same-origin-helpers` fixes the guard upstream — once that lands in a tagged pin, empty-string becomes valid as a same-origin signal. Until then, use `window.location.origin`.
+
 ---
 
 ## Entitlement check (door 1, part 2)
